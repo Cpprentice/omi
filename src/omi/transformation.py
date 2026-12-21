@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from pyshacl import shacl_rules
-from rdflib import Graph
+from rdflib import Dataset, Graph, URIRef
 
 from omi.crosswalks.xml_ingest import DATACITE_CONFIG, XmlIngestError, ingest_xml
 
@@ -15,7 +15,8 @@ Get Input data -> ingest into rdflib graph ->  perform crosswalk -> egress as rd
 
 Needed Functions:
 - Detect input file format
-- Transform input format into useable format by rdflib -> see https://rdflib.readthedocs.io/en/stable/apidocs/rdflib.plugins.parsers/#rdflib.plugins.parsers
+- Transform input format into useable format by rdflib
+  -> see https://rdflib.readthedocs.io/en/stable/apidocs/rdflib.plugins.parsers/#rdflib.plugins.parsers
     - json -> jsonld
 - Create Graph from Input
 - Perform Crosswalk -> (Mapping will be presented in shacl rules)
@@ -27,6 +28,9 @@ Needed Functions:
 # lands here, plain JSON without '@context' is rejected loudly instead of
 # silently ingesting zero triples.
 OEM_CONTEXT_FILE = Path(__file__).parent / "contexts" / "oemetadata_v2.jsonld"
+
+# Named graph that holds the crosswalk input inside perform_crosswalk.
+_INPUT_GRAPH_ID = URIRef("urn:omi:input")
 
 
 class TransformationError(Exception):
@@ -54,19 +58,19 @@ def detect_file_format(input_data_file_path: Path) -> str:
     suffix = input_data_file_path.suffix.lower()
 
     format_map = {
-        '.json': 'json',
-        '.jsonld': 'json-ld',
+        ".json": "json",
+        ".jsonld": "json-ld",
         # bare .xml is metadata-spec XML (DataCite kernel), handled by the
         # generic XML walker — NOT RDF/XML, which rdflib's 'xml' parser expects
-        '.xml': 'datacite-xml',
-        '.rdf': 'xml',
-        '.ttl': 'turtle',
-        '.turtle': 'turtle',
-        '.n3': 'n3',
-        '.nt': 'nt',
-        '.ntriples': 'nt',
-        '.html': 'rdfa',
-        '.xhtml': 'rdfa',
+        ".xml": "datacite-xml",
+        ".rdf": "xml",
+        ".ttl": "turtle",
+        ".turtle": "turtle",
+        ".n3": "n3",
+        ".nt": "nt",
+        ".ntriples": "nt",
+        ".html": "rdfa",
+        ".xhtml": "rdfa",
     }
 
     file_format = format_map.get(suffix)
@@ -96,7 +100,7 @@ def _load_oem_context() -> dict:
             f"is missing ({OEM_CONTEXT_FILE}). Without a context every key would be dropped "
             "silently (0 triples). Provide '@context' in the input or add the context file."
         )
-    return json.loads(OEM_CONTEXT_FILE.read_text(encoding='utf-8'))
+    return json.loads(OEM_CONTEXT_FILE.read_text(encoding="utf-8"))
 
 
 def _transform_json_to_jsonld(input_data: dict) -> dict:
@@ -115,10 +119,10 @@ def _transform_json_to_jsonld(input_data: dict) -> dict:
     dict
         JSON-LD formatted data
     """
-    if '@context' in input_data:
+    if "@context" in input_data:
         return input_data
     oem_context = _load_oem_context()
-    return {'@context': oem_context['@context'], **input_data}
+    return {"@context": oem_context["@context"], **input_data}
 
 
 def ingest_file(input_data_file_path: Path) -> Graph:
@@ -147,19 +151,19 @@ def ingest_file(input_data_file_path: Path) -> Graph:
 
     graph = Graph()
 
-    if file_format == 'json':
-        with open(input_data_file_path, 'r', encoding='utf-8') as f:
+    if file_format == "json":
+        with open(input_data_file_path, "r", encoding="utf-8") as f:
             json_data = json.load(f)
 
         jsonld_data = _transform_json_to_jsonld(json_data)
 
-        graph.parse(data=json.dumps(jsonld_data), format='json-ld')
-    elif file_format == 'json-ld':
-        with open(input_data_file_path, 'r', encoding='utf-8') as f:
+        graph.parse(data=json.dumps(jsonld_data), format="json-ld")
+    elif file_format == "json-ld":
+        with open(input_data_file_path, "r", encoding="utf-8") as f:
             jsonld_content = f.read()
 
-        graph.parse(data=jsonld_content, format='json-ld')
-    elif file_format == 'datacite-xml':
+        graph.parse(data=jsonld_content, format="json-ld")
+    elif file_format == "datacite-xml":
         try:
             graph = ingest_xml(input_data_file_path, DATACITE_CONFIG)
         except XmlIngestError as error:
@@ -179,8 +183,9 @@ def ingest_file(input_data_file_path: Path) -> Graph:
 def perform_crosswalk(input_graph: Graph, crosswalk_file_path: Path) -> Graph:
     """Perform the crosswalk transformation on the input graph using SHACL rules.
 
-    Runs the SHACL-AF rules (pySHACL Rules Expander Mode) and returns only the
-    derived triples — the target-shaped staging graph.
+    Runs the SHACL-AF rules (pySHACL Rules Expander Mode) and returns exactly the
+    derived triples (every triple a rule asserts, even one that also exists in the
+    input) — the target-shaped staging graph.
 
     Parameters
     ----------
@@ -195,18 +200,17 @@ def perform_crosswalk(input_graph: Graph, crosswalk_file_path: Path) -> Graph:
         The derived rdflib Graph after applying SHACL rules
     """
     rules_graph = Graph()
-    rules_graph.parse(str(crosswalk_file_path), format='turtle')
+    rules_graph.parse(str(crosswalk_file_path), format="turtle")
 
-    output_graph = shacl_rules(input_graph, shacl_graph=rules_graph, advanced=True, inplace=False, debug=True)
+    # Input goes into a named graph so pySHACL writes the derived triples to the
+    # (empty) default graph — taken whole, even triples that also exist in the input.
+    dataset = Dataset()
+    named_input = dataset.graph(_INPUT_GRAPH_ID)
+    named_input += input_graph
 
-    # shacl_rules() may return a Dataset (quads); keep only the new triples.
-    # Staging namespaces differ from input namespaces by design, so rules
-    # never need to re-assert an input triple.
-    derived = Graph()
-    for triple in output_graph.default_graph.triples((None, None, None)):
-        if triple not in input_graph:
-            derived.add(triple)
+    output = shacl_rules(dataset, shacl_graph=rules_graph, advanced=True, inplace=False)
 
+    derived = output.default_graph
     # carry the crosswalk's namespace bindings (e.g. dck:, exOut:) along
     for prefix, namespace in rules_graph.namespaces():
         derived.bind(prefix, namespace)
@@ -214,7 +218,7 @@ def perform_crosswalk(input_graph: Graph, crosswalk_file_path: Path) -> Graph:
     return derived
 
 
-def egress_graph(graph: Graph, output_stream: io.IOBase, output_format: str = 'turtle') -> None:
+def egress_graph(graph: Graph, output_stream: io.IOBase, output_format: str = "turtle") -> None:
     """Serialize and write the RDF graph to the output stream.
 
     Parameters
@@ -233,10 +237,10 @@ def egress_graph(graph: Graph, output_stream: io.IOBase, output_format: str = 't
         If the format is unsupported or serialization fails
     """
     # alias handling must happen before the supported-formats check
-    aliases = {'rdf': 'xml', 'ttl': 'turtle', 'ntriples': 'nt'}
+    aliases = {"rdf": "xml", "ttl": "turtle", "ntriples": "nt"}
     output_format = aliases.get(output_format, output_format)
 
-    supported_formats = ['turtle', 'n3', 'nt', 'pretty-xml', 'xml', 'json-ld']
+    supported_formats = ["turtle", "n3", "nt", "pretty-xml", "xml", "json-ld"]
 
     if output_format not in supported_formats:
         raise TransformationError(f"Unsupported output format: {output_format}. Supported: {supported_formats}")
@@ -244,12 +248,14 @@ def egress_graph(graph: Graph, output_stream: io.IOBase, output_format: str = 't
     serialized = graph.serialize(format=output_format)
 
     if isinstance(serialized, bytes):
-        output_stream.write(serialized.decode('utf-8'))
+        output_stream.write(serialized.decode("utf-8"))
     else:
         output_stream.write(str(serialized))
 
 
-def transform_metadata(input_data_file_path: Path, output_stream: io.IOBase, crosswalk_file_path: Path, output_format: str = 'turtle'):
+def transform_metadata(
+    input_data_file_path: Path, output_stream: io.IOBase, crosswalk_file_path: Path, output_format: str = "turtle"
+):
     """Main function to perform transformation between different metadata standards.
 
     Parameters
@@ -271,15 +277,17 @@ def transform_metadata(input_data_file_path: Path, output_stream: io.IOBase, cro
     # TODO checking input data version against schema version in the crosswalk would be useful
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     """Debug main for testing the transformation with SHACL crosswalk."""
-    import sys
     import datetime
+    import sys
 
-    def debug_transform(input_file: str = 'tests/test_data/transformation/datacite-example-full-v4.xml',
-                        crosswalk_file: str = 'tests/test_data/transformation/datacite_4_7_to_oemetadata_2_0_4.ttl',
-                        output_format: str = 'turtle',
-                        output_file: str | None = None):
+    def debug_transform(
+        input_file: str = "tests/test_data/transformation/datacite-example-full-v4.xml",
+        crosswalk_file: str = "tests/test_data/transformation/datacite_4_7_to_oemetadata_2_0_4.ttl",
+        output_format: str = "turtle",
+        output_file: str | None = None,
+    ):
         """Execute a transformation and display debugging information.
 
         Parameters
@@ -321,6 +329,7 @@ if __name__ == '__main__':
         except Exception as e:
             print(f"  ✗ Ingest failed: {e}")
             import traceback
+
             traceback.print_exc()
             sys.exit(1)
 
@@ -328,11 +337,12 @@ if __name__ == '__main__':
         print("\n[2] APPLYING SHACL CROSSWALK...")
         try:
             output_graph = perform_crosswalk(input_graph, crosswalk_path)
-            print(f"  ✓ Crosswalk completed")
+            print("  ✓ Crosswalk completed")
             print(f"  ✓ Derived graph has {len(output_graph)} triples")
         except Exception as e:
             print(f"  ✗ Crosswalk failed: {e}")
             import traceback
+
             traceback.print_exc()
             sys.exit(1)
 
@@ -342,19 +352,19 @@ if __name__ == '__main__':
         if output_file:
             out_path = Path(output_file)
         else:
-            timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = Path(f"output_{timestamp}.{output_format}")
         print(f"  Writing to: {out_path}")
 
         try:
-            with open(out_path, 'w', encoding='utf-8') as out_stream:
+            with open(out_path, "w", encoding="utf-8") as out_stream:
                 egress_graph(output_graph, out_stream, output_format)
-            print(f"  ✓ Successfully wrote output")
+            print("  ✓ Successfully wrote output")
 
             if not output_file:
                 print("\n[OUTPUT PREVIEW]")
                 print("-" * 40)
-                content = out_path.read_text(encoding='utf-8')
+                content = out_path.read_text(encoding="utf-8")
                 print(content[:1000])
                 if len(content) > 1000:
                     print("...")
@@ -362,6 +372,7 @@ if __name__ == '__main__':
         except Exception as e:
             print(f"  ✗ Egress failed: {e}")
             import traceback
+
             traceback.print_exc()
             sys.exit(1)
 
@@ -382,14 +393,14 @@ if __name__ == '__main__':
         #     output_format=args[2] if len(args) > 2 else 'turtle',
         #     output_file=args[3] if len(args) > 3 else None,
         # )
-        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-        out_path = Path(f"tests/test_data/output_{timestamp}.turtle")    
-        with open(out_path, 'w', encoding='utf-8') as out_stream:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = Path(f"tests/test_data/output_{timestamp}.turtle")
+        with open(out_path, "w", encoding="utf-8") as out_stream:
             test = transform_metadata(
                 input_data_file_path=Path("tests/test_data/transformation/datacite-example-full-v4.xml"),
                 crosswalk_file_path=Path("tests/test_data/transformation/datacite_4_7_to_oemetadata_2_0_4.ttl"),
-                output_stream=out_stream
-                )
+                output_stream=out_stream,
+            )
 
     else:
         debug_transform()
